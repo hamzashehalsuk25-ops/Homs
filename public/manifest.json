@@ -1,0 +1,17 @@
+{
+  "name": "مانجا أوفرسيت",
+  "short_name": "MangaOverset",
+  "description": "مترجم المانجا الفوري بالذكاء الاصطناعي",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#020617",
+  "theme_color": "#6366f1",
+  "icons": [
+    {
+      "src": "https://cdn-icons-png.flaticon.com/512/3443/3443317.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

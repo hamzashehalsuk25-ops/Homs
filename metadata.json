@@ -1,0 +1,6 @@
+{
+  "name": "Remix: مانجا أوفرسيت (Manga Overset)",
+  "description": "تطبيق ويب متطور لترجمة المانجا والمانهوا بشكل فوري. يستخدم الذكاء الاصطناعي لاكتشاف فقاعات النصوص وترجمتها إلى العربية مع الحفاظ على جمالية الصفحة الأصلية.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
