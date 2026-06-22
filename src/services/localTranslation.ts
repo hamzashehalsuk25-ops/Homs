@@ -8,7 +8,7 @@ export async function translateTextLocal(
   onProgress?: (progress: number) => void
 ) {
   try {
-    const modelName = 'Xenova/opus-mt-ja-en'; 
+    const modelName = 'Xenova/opus-mt-en-ar'; 
     
     if (!translator || currentModel !== modelName) {
       translator = await pipeline('translation', modelName, {
@@ -31,4 +31,23 @@ export async function translateTextLocal(
 
 // Progress bit
 export let downloadProgress = 0;
-// Note: pipeline allows progress callbacks
+
+export async function preloadModel(onProgress?: (progress: number) => void) {
+  const modelName = 'Xenova/opus-mt-en-ar';
+  try {
+    if (!translator || currentModel !== modelName) {
+      translator = await pipeline('translation', modelName, {
+        progress_callback: (p: any) => {
+          if (p.status === 'progress' && onProgress) {
+            onProgress(p.progress || 0);
+          }
+        }
+      });
+      currentModel = modelName;
+    }
+    return true;
+  } catch (error) {
+    console.error('Model preload failed:', error);
+    return false;
+  }
+}

@@ -20,15 +20,14 @@ export interface TranslationResult {
 
 export type AppState = 'IDLE' | 'UPLOADING' | 'PROCESSING' | 'VIEWING' | 'ERROR' | 'PDF_PAGES';
 
-export type Vendor = 'google' | 'openai' | 'anthropic' | 'deepseek' | 'device';
+export type OcrQuality = 'fast' | 'accurate';
+
+export type Vendor = 'google' | 'device';
 
 export type ModelType = 
   | 'gemini-3-flash-preview' 
   | 'gemini-flash-latest' 
   | 'gemini-3.1-pro-preview'
-  | 'gpt-4o'
-  | 'gpt-4o-mini'
-  | 'claude-3-5-sonnet-latest'
   | 'local-compute-ocr';
 
 export interface ModelInfo {

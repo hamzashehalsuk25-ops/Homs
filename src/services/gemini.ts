@@ -97,15 +97,7 @@ export async function translateMangaPage(
       const jsonMatch = text.match(/\{[\s\S]*\}/);
       parsed = JSON.parse(jsonMatch ? jsonMatch[0] : text);
     } else {
-      // Call backend proxy for OpenAI/Anthropic to protect keys
-      const response = await axios.post('/api/translate', {
-        images,
-        model: selectedModel,
-        mimeType: normalizedMime
-      }, {
-        headers: { 'Content-Type': 'application/json' }
-      });
-      parsed = response.data;
+      throw new Error(`Model ${selectedModel} is not supported directly in the frontend.`);
     }
     
     // Normalize response: add IDs and correct page numbers
@@ -138,17 +130,22 @@ export async function translateMangaPage(
 
     // Explicitly check for status codes if available
     const status = error.status || error.response?.status;
-    const isQuotaError = status === 429 || error.message?.toLowerCase().includes('quota') || error.message?.toLowerCase().includes('resource_exhausted');
+    const errorMsg = String(serverMessage || error.message).toLowerCase();
+    const isQuotaError = status === 429 || 
+                        errorMsg.includes('quota') || 
+                        errorMsg.includes('resource_exhausted') || 
+                        errorMsg.includes('429');
 
-    if (isQuotaError && attempt < 3) {
-      const waitTime = (attempt + 1) * 5000; // 5s, 10s, 15s
-      console.log(`Quota hit, waiting ${waitTime/1000} seconds before retry ${attempt + 1}...`);
+    if (isQuotaError && attempt < 4) {
+      // Exponential backoff: 15s, 30s, 45s, 60s
+      const waitTime = (attempt + 1) * 15000; 
+      console.log(`Quota hit (429), waiting ${waitTime/1000} seconds before retry ${attempt + 1}/4...`);
       await new Promise(r => setTimeout(r, waitTime));
       return translateMangaPage(base64Data, mimeType, selectedModel, attempt + 1);
     }
 
     if (isQuotaError) {
-      throw new Error("لقد تجاوزت حصة الاستخدام المسموح بها (Quota Exceeded). يرجى الانتظار 30-60 ثانية قبل المحاولة مرة أخرى، أو استخدم 'الوضع المحلي' لتجنب استهلاك الحصة.");
+      throw new Error("لقد تجاوزت حصة الاستخدام المسموح بها (Quota Exceeded). يرجى الانتظار 60 ثانية قبل المحاولة مرة أخرى، أو التبديل إلى 'الوضع المحلي' لتجنب استهلاك الحصة.");
     }
 
     // Do not retry on auth/quota/unsupported/balance errors as they need user intervention

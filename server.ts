@@ -2,8 +2,6 @@ import express from "express";
 import path from "path";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type } from "@google/genai";
-import OpenAI from "openai";
-import Anthropic from "@anthropic-ai/sdk";
 import axios from "axios";
 import dotenv from "dotenv";
 
@@ -41,8 +39,6 @@ async function startServer() {
   app.use(express.json({ limit: "50mb" }));
 
   const geminiClient = process.env.GEMINI_API_KEY ? new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY }) : null;
-  const openaiClient = process.env.OPENAI_API_KEY ? new OpenAI({ apiKey: process.env.OPENAI_API_KEY }) : null;
-  const anthropicClient = process.env.ANTHROPIC_API_KEY ? new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY }) : null;
 
   app.post("/api/translate", async (req, res) => {
     const { images, model, mimeType = "image/jpeg" } = req.body;
@@ -53,56 +49,7 @@ async function startServer() {
 
       let result;
 
-      if (model.startsWith("gpt")) {
-        if (!openaiClient) throw new Error("OPENAI_API_KEY is not configured. Please add it to your project secrets.");
-        console.log(`[OpenAI] Generating content for ${model}...`);
-        const messages: any[] = [
-          { role: "system", content: SYSTEM_INSTRUCTION },
-          {
-            role: "user",
-            content: [
-              { type: "text", text: "Detect and translate these manga pages into Arabic. Return JSON only." },
-              ...images.map((base64: string) => ({
-                type: "image_url",
-                image_url: { url: `data:image/jpeg;base64,${base64}` }
-              }))
-            ]
-          }
-        ];
-
-        const response = await openaiClient.chat.completions.create({
-          model,
-          messages,
-          response_format: { type: "json_object" }
-        });
-        const text = response.choices[0].message.content || "{}";
-        result = JSON.parse(text);
-
-      } else if (model.startsWith("claude")) {
-        if (!anthropicClient) throw new Error("ANTHROPIC_API_KEY is not configured. Please add it to your project secrets.");
-        console.log(`[Anthropic] Generating content for ${model}...`);
-        const content: any[] = images.map((base64: string) => ({
-          type: "image",
-          source: {
-            type: "base64",
-            media_type: "image/jpeg",
-            data: base64
-          }
-        }));
-        content.push({ type: "text", text: "Detect and translate these manga pages into Arabic. Return JSON only based on the requested schema." });
-
-        const response = await anthropicClient.messages.create({
-          model,
-          max_tokens: 4096,
-          system: SYSTEM_INSTRUCTION,
-          messages: [{ role: "user", content }]
-        });
-        
-        const textResponse = (response.content[0] as any).text;
-        const jsonMatch = textResponse.match(/\{[\s\S]*\}/);
-        result = JSON.parse(jsonMatch ? jsonMatch[0] : textResponse);
-
-      } else if (model.startsWith("deepseek")) {
+      if (model.startsWith("deepseek")) {
         if (!process.env.DEEPSEEK_API_KEY) throw new Error("DEEPSEEK_API_KEY is not configured. Please add it to your project secrets.");
         console.log(`[DeepSeek] API check for ${model}...`);
         // Note: Standard DeepSeek API does not support vision yet.
@@ -140,7 +87,7 @@ async function startServer() {
         statusCode = 402; // Payment Required
       } else if (model.includes("deepseek")) {
         statusCode = 400;
-        errorMessage = "DeepSeek models are currently not supported for image-based translation as they lack vision capabilities in the standard API. Please use Gemini, GPT-4o, or Claude.";
+        errorMessage = "DeepSeek models are currently not supported for image-based translation as they lack vision capabilities in the standard API. Please use Gemini.";
       }
 
       res.status(statusCode).json({ error: errorMessage });

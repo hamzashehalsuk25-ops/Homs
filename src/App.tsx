@@ -30,11 +30,13 @@ import {
   FileText,
   Download,
   WifiOff,
-  Sparkles
+  Sparkles,
+  Zap,
+  X
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { translateMangaPage } from './services/gemini';
-import { translateTextLocal } from './services/localTranslation';
+import { translateTextLocal, preloadModel } from './services/localTranslation';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from './lib/db';
 import { AppState, TextBubble, TranslationResult, PageResult, ModelType, ModelInfo, Vendor, HistoryItem } from './types';
@@ -47,24 +49,21 @@ pdfjs.GlobalWorkerOptions.workerSrc = `https://unpkg.com/pdfjs-dist@${pdfjs.vers
 // --- Components ---
 
 const MODELS: ModelInfo[] = [
-  { id: 'local-compute-ocr', vendor: 'device', name: 'الترجمة المحلية (Offline)', desc: 'تحليل الصور ومعالجة النصوص باستخدام موارد جهازك فقط (للمتصفحات الحديثة)' },
+  { id: 'local-compute-ocr', vendor: 'device', name: 'الترجمة المحلية (English → Arabic)', desc: 'تحليل الصور وترجمة النصوص الإنجليزية باستخدام موارد جهازك فقط (للمتصفحات الحديثة)' },
   { id: 'gemini-3-flash-preview', vendor: 'google', name: 'Gemini 3 Flash (Alpha)', desc: 'الأسرع والأحدث - موصى به للمانجا' },
   { id: 'gemini-flash-latest', vendor: 'google', name: 'Gemini Flash Stable', desc: 'أداء مستقر وموثوق' },
   { id: 'gemini-3.1-pro-preview', vendor: 'google', name: 'Gemini 3.1 Pro', desc: 'أعلى دقة في الترجمة والفهم' },
-  { id: 'gpt-4o', vendor: 'openai', name: 'GPT-4o', desc: 'يتطلب مفتاح OpenAI API' },
-  { id: 'gpt-4o-mini', vendor: 'openai', name: 'GPT-4o Mini', desc: 'سريع واقتصادي (يتطلب مفتاح)' },
-  { id: 'claude-3-5-sonnet-latest', vendor: 'anthropic', name: 'Claude 3.5 Sonnet', desc: 'يتطلب مفتاح Anthropic API' },
 ];
 
 const ModelSelector = ({ selectedModel, setSelectedModel }: { selectedModel: ModelType, setSelectedModel: (m: ModelType) => void }) => {
-  const vendors: Vendor[] = ['device', 'google', 'openai', 'anthropic'];
+  const vendors: Vendor[] = ['device', 'google'];
   
   return (
     <div className="space-y-4">
       {vendors.map(vendor => (
         <div key={vendor} className="space-y-2">
           <h4 className="text-[9px] font-black uppercase tracking-widest text-slate-500 pl-1 border-r-2 border-slate-800 pr-2">
-            {vendor === 'device' ? 'Local Compute' : vendor === 'google' ? 'Google DeepMind' : vendor === 'openai' ? 'OpenAI' : 'Anthropic'}
+            {vendor === 'device' ? 'Local Compute' : 'Google DeepMind'}
           </h4>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             {MODELS.filter(m => m.vendor === vendor).map((m) => (
@@ -127,17 +126,25 @@ const App = () => {
   const [currentPage, setCurrentPage] = useState(0);
   const [result, setResult] = useState<TranslationResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [quotaWarning, setQuotaWarning] = useState(false);
   const [modelProgress, setModelProgress] = useState(0);
   const [showOriginal, setShowOriginal] = useState(false);
   const [fontSize, setFontSize] = useState(12);
   const [opacity, setOpacity] = useState(0.85); // Matches theme default
   const [selectedModel, setSelectedModel] = useState<ModelType>('gemini-3-flash-preview');
+  const [ocrQuality, setOcrQuality] = useState<'fast' | 'accurate'>('accurate');
+  const [keepAwake, setKeepAwake] = useState(true);
+  const [showSidebar, setShowSidebar] = useState(true);
+  const [isPreloading, setIsPreloading] = useState(false);
+  const [preloadProgress, setPreloadProgress] = useState(0);
+  const [modelReady, setModelReady] = useState(false);
   const [editingBubbleId, setEditingBubbleId] = useState<string | null>(null);
   const [currentHistoryId, setCurrentHistoryId] = useState<string | null>(null);
   const history = useLiveQuery(() => db.history.orderBy('timestamp').reverse().toArray()) || [];
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [isOnline, setIsOnline] = useState(navigator.onLine);
+  const wakeLockRef = useRef<any>(null);
 
   useEffect(() => {
     const handleOnline = () => setIsOnline(true);
@@ -149,6 +156,53 @@ const App = () => {
       window.removeEventListener('offline', handleOffline);
     };
   }, []);
+
+  // Screen Wake Lock Logic
+  useEffect(() => {
+    const requestWakeLock = async () => {
+      if ('wakeLock' in navigator && state === 'PROCESSING' && keepAwake) {
+        try {
+          // Wake lock is only allowed when page is visible
+          if (document.visibilityState === 'visible') {
+            wakeLockRef.current = await (navigator as any).wakeLock.request('screen');
+            console.log('Screen Wake Lock is active');
+          }
+        } catch (err: any) {
+          if (err.name === 'NotAllowedError') {
+            console.warn('Wake Lock is disallowed by permissions policy or user settings.');
+          } else {
+            console.error('Wake Lock Error:', err);
+          }
+        }
+      }
+    };
+
+    const releaseWakeLock = async () => {
+      if (wakeLockRef.current) {
+        await wakeLockRef.current.release();
+        wakeLockRef.current = null;
+        console.log('Screen Wake Lock released');
+      }
+    };
+
+    if (state === 'PROCESSING' && keepAwake) {
+      requestWakeLock();
+      
+      const handleVisibilityChange = async () => {
+        if (wakeLockRef.current !== null && document.visibilityState === 'visible') {
+          requestWakeLock();
+        }
+      };
+      
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+      return () => {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+        releaseWakeLock();
+      };
+    } else {
+      releaseWakeLock();
+    }
+  }, [state, keepAwake]);
 
   const saveToHistory = async (name: string, result: TranslationResult, model: ModelType, originalImage?: string) => {
     const id = crypto.randomUUID();
@@ -181,6 +235,18 @@ const App = () => {
       setImage({ url: 'history_fallback', base64: '', type: 'image/jpeg' });
     }
     setState('VIEWING');
+  };
+
+  const handlePreloadModel = async () => {
+    setIsPreloading(true);
+    setPreloadProgress(0);
+    const success = await preloadModel((p) => {
+      setPreloadProgress(p);
+    });
+    if (success) {
+      setModelReady(true);
+    }
+    setIsPreloading(false);
   };
 
   const deleteHistoryItem = async (id: string, e: React.MouseEvent) => {
@@ -317,8 +383,11 @@ const App = () => {
         // Offline OCR Mode - Device Compute Resource
         setState('PROCESSING');
         try {
-          const { createWorker } = await import('tesseract.js');
-          const worker = await createWorker(['jpn', 'eng']); 
+              const { createWorker } = await import('tesseract.js');
+              const worker = await createWorker('eng', 1, {
+                logger: m => console.log(m),
+                errorHandler: e => console.error(e),
+              }); 
           
           if (isPDF) {
             const pdf = await pdfjs.getDocument({ data: arrayBuffer }).promise;
@@ -330,7 +399,8 @@ const App = () => {
             for (let i = 0; i < totalPages; i++) {
               setCurrentPage(i);
               const page = await pdf.getPage(i + 1);
-              const viewport = page.getViewport({ scale: 1.5 });
+              const scale = ocrQuality === 'accurate' ? 2.0 : 1.0;
+              const viewport = page.getViewport({ scale });
               const canvas = document.createElement('canvas');
               const ctx = canvas.getContext('2d');
               canvas.height = viewport.height;
@@ -375,7 +445,24 @@ const App = () => {
             saveToHistory(file.name, { pages: offlinePages }, selectedModel, 'pdf_placeholder');
           } else {
             // Image Offline OCR
-            const ret = await worker.recognize(`data:${file.type};base64,${base64}`);
+            let ocrSource: string | HTMLCanvasElement = `data:${file.type};base64,${base64}`;
+            
+            if (ocrQuality === 'accurate') {
+              const img = new Image();
+              await new Promise((resolve) => {
+                img.onload = resolve;
+                img.src = ocrSource as string;
+              });
+              
+              const canvas = document.createElement('canvas');
+              const ctx = canvas.getContext('2d');
+              canvas.width = img.width * 2;
+              canvas.height = img.height * 2;
+              ctx?.drawImage(img, 0, 0, canvas.width, canvas.height);
+              ocrSource = canvas;
+            }
+
+            const ret = await worker.recognize(ocrSource);
             await worker.terminate();
             
             const data = ret.data as any;
@@ -468,6 +555,7 @@ const App = () => {
               const batchBase64Clean = currentBatchRendered.map(p => p.split(',')[1]);
               const translation = await translateMangaPage(batchBase64Clean, 'image/jpeg', selectedModel);
               
+              setQuotaWarning(false);
               const batchResults: PageResult[] = [];
               if (translation.pages) {
                 translation.pages.forEach((p, idx) => {
@@ -515,8 +603,12 @@ const App = () => {
                 lowerMsg.includes('insufficient') ||
                 lowerMsg.includes('auth') ||
                 lowerMsg.includes('limit') ||
-                lowerMsg.includes('exhausted')
+                lowerMsg.includes('exhausted') ||
+                lowerMsg.includes('429')
               ) {
+                if (lowerMsg.includes('quota') || lowerMsg.includes('limit') || lowerMsg.includes('exhausted') || lowerMsg.includes('429')) {
+                  setQuotaWarning(true);
+                }
                 setError(`تنبيه (حصة الاستخدام): تم تجاوز معدل الطلبات المسموح به. يرجى الانتظار دقيقة أو التبديل إلى 'الوضع المحلي' لاستخدام موارد جهازك بدلاً من السحاب.`);
                 setState('ERROR');
                 return;
@@ -555,6 +647,7 @@ const App = () => {
         setState('PROCESSING');
         try {
           const translation = await translateMangaPage(base64, file.type, selectedModel);
+          setQuotaWarning(false);
           setResult(translation);
           setState('VIEWING');
           saveToHistory(file.name, translation, selectedModel, dataUrl); // Save full image to IndexedDB
@@ -572,8 +665,12 @@ const App = () => {
             lowerMsg.includes('insufficient') ||
             lowerMsg.includes('auth') ||
             lowerMsg.includes('limit') ||
-            lowerMsg.includes('exhausted')
+            lowerMsg.includes('exhausted') ||
+            lowerMsg.includes('429')
           ) {
+            if (lowerMsg.includes('quota') || lowerMsg.includes('limit') || lowerMsg.includes('exhausted') || lowerMsg.includes('429')) {
+              setQuotaWarning(true);
+            }
             setError(`خطأ تقني: ${errMsg}. تأكد من إعداد مفاتيح API الخاصة بك والتحقق من الرصيد.`);
           } else {
             setError(errMsg);
@@ -654,6 +751,84 @@ const App = () => {
                     <span className="text-[10px] font-bold uppercase tracking-[0.2em]">اختر محرك الذكاء الاصطناعي</span>
                   </div>
                   <ModelSelector selectedModel={selectedModel} setSelectedModel={setSelectedModel} />
+                  
+                  {selectedModel === 'local-compute-ocr' && (
+                    <motion.div 
+                      initial={{ opacity: 0, y: -10 }} 
+                      animate={{ opacity: 1, y: 0 }}
+                      className="mt-6 p-4 bg-indigo-500/5 border border-indigo-500/10 rounded-2xl space-y-4"
+                    >
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2">
+                          <Settings className="w-3 h-3 text-indigo-400" />
+                          <h4 className="text-[10px] font-black uppercase tracking-widest text-indigo-400">إعدادات التعوف (OCR)</h4>
+                        </div>
+                        <div className="flex bg-slate-800 p-1 rounded-xl border border-slate-700">
+                          <button
+                            onClick={() => setOcrQuality('fast')}
+                            className={`px-4 py-1.5 text-[10px] font-bold rounded-lg transition-all ${ocrQuality === 'fast' ? 'bg-indigo-600 text-white shadow-lg' : 'text-slate-400 hover:text-slate-200'}`}
+                          >
+                            سريع
+                          </button>
+                          <button
+                            onClick={() => setOcrQuality('accurate')}
+                            className={`px-4 py-1.5 text-[10px] font-bold rounded-lg transition-all ${ocrQuality === 'accurate' ? 'bg-indigo-600 text-white shadow-lg' : 'text-slate-400 hover:text-slate-200'}`}
+                          >
+                            دقيق
+                          </button>
+                        </div>
+                      </div>
+                      
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div 
+                          onClick={() => setOcrQuality('fast')}
+                          className={`p-3 rounded-xl border cursor-pointer transition-all ${ocrQuality === 'fast' ? 'bg-indigo-500/10 border-indigo-500/30 ring-1 ring-indigo-500/20' : 'bg-slate-900/50 border-slate-800 opacity-60 hover:opacity-100'}`}
+                        >
+                          <div className="flex items-center gap-1.5 mb-2">
+                            <div className="w-5 h-5 rounded-full bg-slate-800 flex items-center justify-center">
+                              <WifiOff className="w-2.5 h-2.5 text-indigo-400" />
+                            </div>
+                            <span className="text-[10px] font-black text-slate-200 uppercase tracking-tighter">سريع (نصف الدقة)</span>
+                          </div>
+                          <p className="text-[9px] text-slate-400 leading-relaxed font-medium">
+                            سرعة معالجة عالية. ممتاز للنصوص الواضحة والمباشرة. يقلل من استهلاك موارد الجهاز.
+                          </p>
+                        </div>
+                        <div 
+                          onClick={() => setOcrQuality('accurate')}
+                          className={`p-3 rounded-xl border cursor-pointer transition-all ${ocrQuality === 'accurate' ? 'bg-green-500/10 border-green-500/30 ring-1 ring-green-500/20' : 'bg-slate-900/50 border-slate-800 opacity-60 hover:opacity-100'}`}
+                        >
+                          <div className="flex items-center gap-1.5 mb-2">
+                            <div className="w-5 h-5 rounded-full bg-slate-800 flex items-center justify-center">
+                              <Sparkles className="w-2.5 h-2.5 text-green-400" />
+                            </div>
+                            <span className="text-[10px] font-black text-slate-200 uppercase tracking-tighter">دقيق (دقة مضاعفة)</span>
+                          </div>
+                          <p className="text-[9px] text-slate-400 leading-relaxed font-medium">
+                            تحليل أعمق للصورة. أفضل للخطوط الصغيرة والمعقدة. قد يكون أبطأ في المعالجة.
+                          </p>
+                        </div>
+                      </div>
+                    </motion.div>
+                  )}
+                </div>
+
+                <div className="w-full max-w-lg mb-6 p-4 bg-slate-900/50 border border-slate-800 rounded-2xl flex items-center justify-between">
+                  <div className="flex items-center gap-3">
+                    <div className={`p-2 rounded-xl border ${keepAwake ? 'bg-indigo-500/10 border-indigo-500/20 text-indigo-400' : 'bg-slate-800 border-slate-700 text-slate-500'}`}>
+                      {keepAwake ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
+                    </div>
+                    <div className="text-right">
+                      <p className="text-xs font-bold text-slate-200">إبقاء الشاشة يقظة</p>
+                      <p className="text-[10px] text-slate-500">منع انطفاء الشاشة أتوماتيكياً أثناء الترجمات الطويلة</p>
+                    </div>
+                  </div>
+                  <button 
+                    onClick={() => setKeepAwake(!keepAwake)}
+                    className={`relative w-12 h-6 rounded-full transition-colors duration-200 focus:outline-none ${keepAwake ? 'bg-indigo-600' : 'bg-slate-700'}`}
+                  >
+                    <div className={`absolute top-1 left-1 bg-white w-4 h-4 rounded-full transition-transform duration-200 ${keepAwake ? 'translate-x-6' : 'translate-x-0'}`} />
+                  </button>
                 </div>
 
                 <div 
@@ -692,8 +867,9 @@ const App = () => {
                             await db.history.clear();
                           }
                         }}
-                        className="text-[9px] font-bold uppercase tracking-widest text-red-500 hover:text-red-400 transition-colors"
+                        className="flex items-center gap-1.5 px-3 py-1 bg-red-500/10 hover:bg-red-500/20 text-red-500 rounded-full text-[9px] font-black uppercase tracking-widest transition-all border border-red-500/20"
                       >
+                        <Trash2 className="w-3 h-3" />
                         إفراغ المكتبة
                       </button>
                     </div>
@@ -711,14 +887,19 @@ const App = () => {
                               <span className="px-1.5 py-0.5 bg-slate-800 rounded text-[9px] text-slate-400">{h.model.split('-')[0]}</span>
                             </div>
                           </div>
-                          <div className="flex items-center gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
+                          <div className="flex items-center gap-2">
                             <button 
-                              onClick={(e) => deleteHistoryItem(h.id, e)}
-                              className="p-2 hover:bg-red-500/10 text-slate-500 hover:text-red-500 rounded-lg transition-colors"
+                              onClick={(e) => {
+                                if (confirm('هل أنت متأكد من حذف هذا السجل؟')) {
+                                  deleteHistoryItem(h.id, e);
+                                }
+                              }}
+                              className="p-2 hover:bg-red-500/10 text-red-500/40 hover:text-red-500 rounded-lg transition-colors border border-transparent hover:border-red-500/20"
+                              title="حذف"
                             >
-                              <Trash2 className="w-4 h-4" />
+                              <X className="w-4 h-4" />
                             </button>
-                            <ArrowRight className="w-4 h-4 text-indigo-500 ml-2" />
+                            <ArrowRight className="w-4 h-4 text-indigo-500 ml-2 group-hover:translate-x-1 transition-transform" />
                           </div>
                         </div>
                       ))}
@@ -748,6 +929,14 @@ const App = () => {
                 <h3 className="text-2xl font-black">
                   {(selectedModel === 'local-compute-ocr' || !isOnline) ? 'معالجة محلية (Device Compute)...' : 'جاري المعالجة السحابية...'}
                 </h3>
+                {keepAwake && (
+                  <div className="flex items-center justify-center gap-2 mb-2">
+                    <span className="flex items-center gap-1.5 px-2 py-0.5 bg-indigo-500/10 border border-indigo-500/20 rounded-full text-[9px] font-black text-indigo-400 uppercase tracking-widest">
+                      <Eye className="w-2.5 h-2.5" />
+                      Screen Active
+                    </span>
+                  </div>
+                )}
                 {(selectedModel === 'local-compute-ocr' || !isOnline) && (
                   <div className="space-y-4">
                     <p className="text-indigo-400 text-xs font-bold animate-pulse">يتم الآن استخدام قدرات جهازك لتحليل النص بدون إرسال بيانات (MarianMT)</p>
@@ -914,117 +1103,193 @@ const App = () => {
                 </div>
               </div>
 
+              {/* Top Left Sidebar Toggle */}
+              <div className="fixed top-8 left-8 z-50">
+                <button 
+                  onClick={() => setShowSidebar(!showSidebar)}
+                  className={`p-3 rounded-2xl transition-all shadow-2xl border ${showSidebar ? 'bg-indigo-600 text-white border-indigo-500' : 'bg-slate-900/80 backdrop-blur-xl text-slate-400 border-slate-800'}`}
+                  title={showSidebar ? "إخفاء التفاصيل" : "عرض التفاصيل"}
+                >
+                  {showSidebar ? <X className="w-5 h-5" /> : <ChevronRight className="w-5 h-5" />}
+                </button>
+              </div>
+
               {/* Sidebar */}
-              <aside className="w-[380px] bg-slate-950 border-l border-slate-800 p-8 flex flex-col gap-8 shrink-0 overflow-y-auto custom-scrollbar">
-                <section className="space-y-4">
-                  <h3 className="text-[10px] font-black text-indigo-400 uppercase tracking-[0.2em] flex items-center gap-2">
-                    <Settings className="w-4 h-4" />
-                    محرك الترجمة والمعالجة
-                  </h3>
-                  
-                  {selectedModel === 'local-compute-ocr' && (
-                    <div className="p-4 bg-indigo-500/5 border border-indigo-500/20 rounded-2xl mb-4">
-                      <p className="text-xs font-bold text-indigo-400 mb-1 flex items-center gap-2">
-                        <Sparkles className="w-3 h-3" />
-                        وضع المعالجة المحلية نشط
-                      </p>
-                      <p className="text-[10px] text-slate-500 leading-relaxed">
-                        يتم الآن استخدام موارد جهازك (WASM) لتحليل الصور. هذا الوضع لا يستهلك حصص الإنترنت ويضمن خصوصية كاملة.
-                      </p>
-                    </div>
-                  )}
-
-                  <ModelSelector selectedModel={selectedModel} setSelectedModel={setSelectedModel} />
-                </section>
-
-                <section className="space-y-4">
-                  <h3 className="text-[10px] font-black text-indigo-400 uppercase tracking-[0.2em] flex items-center gap-2">
-                    <Languages className="w-4 h-4" />
-                    Language Mapping
-                  </h3>
-                  <div className="grid grid-cols-2 gap-3">
-                    <div className="p-4 bg-slate-900 rounded-2xl border border-slate-800">
-                      <p className="text-[9px] text-slate-500 uppercase font-black mb-1.5 opacity-60">Source</p>
-                      <p className="text-sm font-bold">Auto-Detect</p>
-                    </div>
-                    <div className="p-4 bg-slate-900 rounded-2xl border border-indigo-500/30">
-                      <p className="text-[9px] text-indigo-400 uppercase font-black mb-1.5 opacity-80">Target</p>
-                      <p className="text-sm font-bold">Arabic</p>
-                    </div>
-                  </div>
-                </section>
-
-                <section className="space-y-5">
-                  <h3 className="text-[10px] font-black text-indigo-400 uppercase tracking-[0.2em] flex items-center gap-2">
-                    <Settings className="w-4 h-4" />
-                    Visual Tuning
-                  </h3>
-                  <div className="space-y-6">
-                    <div className="flex flex-col gap-3">
-                      <div className="flex justify-between text-[11px] font-bold">
-                        <span className="text-slate-400 uppercase tracking-widest">Text Size</span>
-                        <span className="text-indigo-400">{fontSize}px</span>
-                      </div>
-                      <div className="relative flex items-center">
-                        <input 
-                          type="range" min="8" max="36" step="1" 
-                          value={fontSize} 
-                          onChange={(e) => setFontSize(Number(e.target.value))}
-                          className="w-full accent-indigo-500 h-1.5 bg-slate-800 rounded-full appearance-none cursor-pointer"
-                        />
-                      </div>
-                    </div>
-
-                    <div className="flex flex-col gap-3">
-                      <div className="flex justify-between text-[11px] font-bold">
-                        <span className="text-slate-400 uppercase tracking-widest">Ink Opacity</span>
-                        <span className="text-indigo-400">{Math.round(opacity * 100)}%</span>
-                      </div>
-                      <div className="relative flex items-center">
-                        <input 
-                          type="range" min="0.4" max="1" step="0.05" 
-                          value={opacity} 
-                          onChange={(e) => setOpacity(Number(e.target.value))}
-                          className="w-full accent-indigo-500 h-1.5 bg-slate-800 rounded-full appearance-none cursor-pointer"
-                        />
-                      </div>
-                    </div>
-                  </div>
-                </section>
-
-                <section className="flex-1 space-y-4">
-                  <h3 className="text-[10px] font-black text-indigo-400 uppercase tracking-[0.2em] flex items-center gap-2">
-                    <Type className="w-4 h-4" />
-                    Detected Segments ({result.pages.find(p => p.pageNumber === currentPage + 1)?.bubbles.length || 0})
-                  </h3>
-                  <div className="space-y-3 pr-2">
-                    {result.pages.find(p => p.pageNumber === currentPage + 1)?.bubbles.map((b, i) => (
-                      <div key={i} className="p-4 bg-slate-900/40 rounded-2xl border border-slate-800/60 hover:bg-slate-900 transition-colors group">
-                        <div className="flex justify-between items-center mb-2">
-                          <span className="text-[9px] text-slate-600 font-bold uppercase tracking-tighter">Segment {String(i+1).padStart(2, '0')}</span>
-                          <span className="text-[10px] text-indigo-500/60 font-mono">X:{Math.round(b.x*100)} Y:{Math.round(b.y*100)}</span>
+              <AnimatePresence>
+                {showSidebar && (
+                  <motion.aside 
+                    initial={{ x: 380, opacity: 0 }}
+                    animate={{ x: 0, opacity: 1 }}
+                    exit={{ x: 380, opacity: 0 }}
+                    transition={{ type: 'spring', damping: 25, stiffness: 200 }}
+                    className="w-[380px] bg-slate-950 border-l border-slate-800 p-8 flex flex-col gap-8 shrink-0 overflow-y-auto custom-scrollbar"
+                  >
+                    <section className="space-y-4">
+                      <h3 className="text-[10px] font-black text-indigo-400 uppercase tracking-[0.2em] flex items-center gap-2">
+                        <Settings className="w-4 h-4" />
+                        محرك الترجمة والمعالجة
+                      </h3>
+                      
+                      {selectedModel === 'local-compute-ocr' && (
+                        <div className="p-4 bg-indigo-500/5 border border-indigo-500/20 rounded-2xl mb-4">
+                          <p className="text-xs font-bold text-indigo-400 mb-1 flex items-center gap-2">
+                            <Sparkles className="w-3 h-3" />
+                            وضع المعالجة المحلية نشط
+                          </p>
+                          <p className="text-[10px] text-slate-500 leading-relaxed">
+                            يتم الآن استخدام موارد جهازك (WASM) لتحليل الصور. هذا الوضع لا يستهلك حصص الإنترنت ويضمن خصوصية كاملة.
+                          </p>
                         </div>
-                        <p className="text-xs text-slate-500 mb-3 font-medium leading-relaxed" dir="ltr">{b.originalText}</p>
-                        <p className="text-sm font-bold text-slate-200 border-t border-slate-800/40 pt-3">
-                          {b.translatedText}
-                        </p>
-                      </div>
-                    ))}
-                  </div>
-                </section>
+                      )}
 
-                <section className="mt-auto shrink-0">
-                  <div className="p-5 bg-indigo-500/5 border border-indigo-500/20 rounded-2xl flex items-center gap-4">
-                    <div className="w-10 h-10 bg-indigo-500/20 rounded-xl flex items-center justify-center shrink-0">
-                      <CheckCircle2 className="w-5 h-5 text-indigo-400" />
-                    </div>
-                    <div>
-                      <p className="text-xs font-black uppercase tracking-widest text-indigo-300">Neural Engine v3</p>
-                      <p className="text-[11px] text-slate-500">{selectedModel} Active</p>
-                    </div>
-                  </div>
-                </section>
-              </aside>
+                      <ModelSelector selectedModel={selectedModel} setSelectedModel={setSelectedModel} />
+                    </section>
+
+                    <section className="space-y-4">
+                      <h3 className="text-[10px] font-black text-indigo-400 uppercase tracking-[0.2em] flex items-center gap-2">
+                        <Download className="w-4 h-4" />
+                        حزمة الترجمة المحلية (Offline)
+                      </h3>
+                      
+                      <div className="p-4 bg-slate-900 rounded-2xl border border-slate-800 space-y-4">
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center gap-2">
+                            <div className={`w-2 h-2 rounded-full ${modelReady ? 'bg-green-500 shadow-[0_0_8px_rgba(34,197,94,0.5)]' : 'bg-slate-700'}`}></div>
+                            <p className="text-xs font-bold text-slate-300">English ➔ Arabic</p>
+                          </div>
+                          {modelReady ? (
+                            <span className="text-[9px] font-black text-green-500 uppercase tracking-widest bg-green-500/10 px-2 py-0.5 rounded-full border border-green-500/20">جاهز للاستخدام</span>
+                          ) : isPreloading ? (
+                            <span className="text-[9px] font-black text-indigo-400 uppercase tracking-widest animate-pulse">جاري التحميل...</span>
+                          ) : (
+                            <span className="text-[9px] font-black text-slate-500 uppercase tracking-widest">غير محمل</span>
+                          )}
+                        </div>
+
+                        {isPreloading && (
+                          <div className="space-y-2">
+                            <div className="flex justify-between text-[10px] font-bold text-slate-500">
+                              <span>جاري تحميل الحزمة (30MB approx.)</span>
+                              <span>{Math.round(preloadProgress * 100)}%</span>
+                            </div>
+                            <div className="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                              <motion.div 
+                                className="h-full bg-indigo-500"
+                                initial={{ width: 0 }}
+                                animate={{ width: `${preloadProgress * 100}%` }}
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {!modelReady && !isPreloading && (
+                          <button 
+                            onClick={handlePreloadModel}
+                            className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-black transition-all shadow-lg shadow-indigo-600/20 flex items-center justify-center gap-2"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            تحميل حزمة الترجمة الآن
+                          </button>
+                        )}
+
+                        {modelReady && (
+                          <p className="text-[10px] text-slate-500 leading-relaxed italic">
+                            تم تحميل الحزمة بنجاح. يمكنك الآن الترجمة في "الوضع المحلي" حتى بدون اتصال بالإنترنت.
+                          </p>
+                        )}
+                      </div>
+                    </section>
+
+                    <section className="space-y-4">
+                      <h3 className="text-[10px] font-black text-indigo-400 uppercase tracking-[0.2em] flex items-center gap-2">
+                        <Languages className="w-4 h-4" />
+                        Language Mapping
+                      </h3>
+                      <div className="grid grid-cols-2 gap-3">
+                        <div className="p-4 bg-slate-900 rounded-2xl border border-slate-800">
+                          <p className="text-[9px] text-slate-500 uppercase font-black mb-1.5 opacity-60">Source</p>
+                          <p className="text-sm font-bold">Auto-Detect</p>
+                        </div>
+                        <div className="p-4 bg-slate-900 rounded-2xl border border-indigo-500/30">
+                          <p className="text-[9px] text-indigo-400 uppercase font-black mb-1.5 opacity-80">Target</p>
+                          <p className="text-sm font-bold">Arabic</p>
+                        </div>
+                      </div>
+                    </section>
+
+                    <section className="space-y-5">
+                      <h3 className="text-[10px] font-black text-indigo-400 uppercase tracking-[0.2em] flex items-center gap-2">
+                        <Settings className="w-4 h-4" />
+                        Visual Tuning
+                      </h3>
+                      <div className="space-y-6">
+                        <div className="flex flex-col gap-3">
+                          <div className="flex justify-between text-[11px] font-bold">
+                            <span className="text-slate-400 uppercase tracking-widest">Text Size</span>
+                            <span className="text-indigo-400">{fontSize}px</span>
+                          </div>
+                          <div className="relative flex items-center">
+                            <input 
+                              type="range" min="8" max="36" step="1" 
+                              value={fontSize} 
+                              onChange={(e) => setFontSize(Number(e.target.value))}
+                              className="w-full accent-indigo-500 h-1.5 bg-slate-800 rounded-full appearance-none cursor-pointer"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="flex flex-col gap-3">
+                          <div className="flex justify-between text-[11px] font-bold">
+                            <span className="text-slate-400 uppercase tracking-widest">Ink Opacity</span>
+                            <span className="text-indigo-400">{Math.round(opacity * 100)}%</span>
+                          </div>
+                          <div className="relative flex items-center">
+                            <input 
+                              type="range" min="0.4" max="1" step="0.05" 
+                              value={opacity} 
+                              onChange={(e) => setOpacity(Number(e.target.value))}
+                              className="w-full accent-indigo-500 h-1.5 bg-slate-800 rounded-full appearance-none cursor-pointer"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    </section>
+
+                    <section className="flex-1 space-y-4">
+                      <h3 className="text-[10px] font-black text-indigo-400 uppercase tracking-[0.2em] flex items-center gap-2">
+                        <Type className="w-4 h-4" />
+                        Detected Segments ({result.pages.find(p => p.pageNumber === currentPage + 1)?.bubbles.length || 0})
+                      </h3>
+                      <div className="space-y-3 pr-2">
+                        {result.pages.find(p => p.pageNumber === currentPage + 1)?.bubbles.map((b, i) => (
+                          <div key={i} className="p-4 bg-slate-900/40 rounded-2xl border border-slate-800/60 hover:bg-slate-900 transition-colors group">
+                            <div className="flex justify-between items-center mb-2">
+                              <span className="text-[9px] text-slate-600 font-bold uppercase tracking-tighter">Segment {String(i+1).padStart(2, '0')}</span>
+                              <span className="text-[10px] text-indigo-500/60 font-mono">X:{Math.round(b.x*100)} Y:{Math.round(b.y*100)}</span>
+                            </div>
+                            <p className="text-xs text-slate-500 mb-3 font-medium leading-relaxed" dir="ltr">{b.originalText}</p>
+                            <p className="text-sm font-bold text-slate-200 border-t border-slate-800/40 pt-3">
+                              {b.translatedText}
+                            </p>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+
+                    <section className="mt-auto shrink-0">
+                      <div className="p-5 bg-indigo-500/5 border border-indigo-500/20 rounded-2xl flex items-center gap-4">
+                        <div className="w-10 h-10 bg-indigo-500/20 rounded-xl flex items-center justify-center shrink-0">
+                          <CheckCircle2 className="w-5 h-5 text-indigo-400" />
+                        </div>
+                        <div>
+                          <p className="text-xs font-black uppercase tracking-widest text-indigo-300">Neural Engine v3</p>
+                          <p className="text-[11px] text-slate-500">{selectedModel} Active</p>
+                        </div>
+                      </div>
+                    </section>
+                  </motion.aside>
+                )}
+              </AnimatePresence>
             </motion.div>
           )}
 
@@ -1038,15 +1303,49 @@ const App = () => {
               <div className="w-20 h-20 bg-red-500/10 rounded-2xl flex items-center justify-center mb-6 border border-red-500/20">
                 <AlertCircle className="w-8 h-8 text-red-500" />
               </div>
-              <div className="max-w-sm text-center">
-                <h3 className="text-2xl font-black mb-3">System Fault Detected</h3>
-                <p className="text-slate-500 text-sm mb-10 leading-relaxed">{error}</p>
-                <button 
-                  onClick={reset}
-                  className="px-8 py-3 bg-red-600 hover:bg-red-500 text-white rounded-xl text-sm font-black transition-all shadow-lg shadow-red-600/20"
-                >
-                  Return to Dashboard
-                </button>
+              <div className="max-w-xl text-center">
+                <h3 className="text-2xl font-black mb-3">نعتذر، حدث عائق في المعالجة</h3>
+                <p className="text-slate-500 text-sm mb-10 leading-relaxed font-medium">{error}</p>
+                
+                <div className="flex flex-wrap gap-4 justify-center mb-8">
+                  <button 
+                    onClick={reset}
+                    className="px-8 py-3 bg-slate-800 hover:bg-slate-700 text-white rounded-xl text-sm font-black transition-all flex items-center gap-2"
+                  >
+                    <ArrowRight className="w-4 h-4" /> العودة للبداية
+                  </button>
+
+                  {quotaWarning && (
+                    <button 
+                      onClick={() => {
+                        setSelectedModel('local-compute-ocr');
+                        setQuotaWarning(false);
+                        reset();
+                      }}
+                      className="px-8 py-3 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-sm font-black transition-all shadow-lg shadow-indigo-600/20 flex items-center gap-2 border border-indigo-400/30"
+                    >
+                      <Sparkles className="w-4 h-4" /> التبديل للوضع المحلي (غير محدود)
+                    </button>
+                  )}
+                </div>
+
+                {quotaWarning && (
+                  <div className="p-6 bg-indigo-500/5 border border-indigo-500/10 rounded-3xl text-right">
+                    <div className="flex items-start gap-4">
+                      <div className="p-3 bg-indigo-500/20 rounded-2xl shrink-0">
+                        <Zap className="w-6 h-6 text-indigo-400" />
+                      </div>
+                      <div>
+                        <h4 className="text-sm font-black text-indigo-300 mb-2 uppercase tracking-widest">ما هو وضع المعالجة المحلي؟</h4>
+                        <p className="text-xs text-slate-500 leading-relaxed font-medium">
+                          خدمات الذكاء الاصطناعي السحابية لها حدود للاستخدام المجاني. 
+                          الوضع المحلي يقوم بتشغيل نماذج الترجمة مباشرة على جهازك (WASM)، 
+                          وهو مجاني تماماً، غير محدود، ويضمن بقاء بياناتك على جهازك فقط.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             </motion.div>
           )}
